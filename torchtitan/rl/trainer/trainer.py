@@ -28,13 +28,13 @@ from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
 from torchtitan.rl.controller.metrics import combine_microbatch_metrics
-from torchtitan.rl.model_state_dict_transport import (
+from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
+from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
     TensorShard,
     TrainerSource,
 )
-from torchtitan.rl.trainer.batcher import TrainingMicrobatch
-from torchtitan.rl.trainer.rdma_microbatch import (
+from torchtitan.rl.transport.rdma_microbatch import (
     RDMAMicrobatch,
     RDMAMicrobatchPrefetcher,
 )
@@ -82,7 +82,7 @@ class Trainer(Configurable):
         config: Trainer.Config with all model/optimizer/parallelism settings.
         precision: Parameter, compute, and gradient-reduction dtypes, from
             ``Controller.Config.precision``.
-        max_num_documents: Fixed varlen metadata capacity configured by the batcher.
+        max_num_documents: Fixed varlen metadata capacity configured by the training batch builder.
         hf_assets_path: Path to HF assets folder for checkpoint loading.
             Shared with the generator (both load from the same HF checkpoint).
     """
@@ -202,8 +202,9 @@ class Trainer(Configurable):
             return
 
         # Capture the dependency when weights become final: the push must wait
-        # for optimizer updates, but not for next-step forward/backward kernels
-        # that may be queued before the concurrent push starts.
+        # for the optimizer updates. optim_step syncs the host before the push
+        # starts, so the stream saves nothing today; it is kept for the TODO in
+        # `Controller._trainer_loop` that overlaps the push with forward/backward.
         self._push_model_state_dict_stream.wait_stream(
             torch.accelerator.current_stream(self.engine.device)
         )
@@ -269,10 +270,10 @@ class Trainer(Configurable):
         """Run one optimizer step's forward/backward microbatches.
 
         Args:
-            microbatch_groups: This rank's column of the batcher's
+            microbatch_groups: This rank's column of the training batch builder's
                 `[num_groups][num_microbatches_per_group][dp_degree]` grid. Under PP, each group runs
-                as one pipeline step. `RDMAMicrobatch`es when `rdma_min_tensor_bytes` is set,
-                read a few ahead of training.
+                as one pipeline step. `RDMAMicrobatch`es unless `rdma_min_tensor_bytes` is None. With
+                `preprocess_microbatch_groups_lazily`, they are read a few ahead of training.
             global_loss_token_counts: Per-objective loss-token counts across the
                 global batch.
             global_routing_token_counts: Per-depth non-padding routing-token
@@ -297,7 +298,7 @@ class Trainer(Configurable):
         microbatches = [
             microbatch for group in microbatch_groups for microbatch in group
         ]
-        # The batcher pads every microbatch to the same token count.
+        # The training batch builder pads every microbatch to the same token count.
         self._step_num_tokens_per_dp_rank = (
             len(microbatches)
             * self.config.training.num_tokens_per_microbatch_per_dp_rank
@@ -391,10 +392,10 @@ class Trainer(Configurable):
         # trainer metrics interface while preserving controller-side aggregation.
         mean_num_flops = self._num_flops
         if engine.parallelism_context.dp_enabled:
-            mean_num_flops = dist_utils.dist_mean(
+            mean_num_flops = dist_utils.dist_mean_tensor(
                 torch.tensor(mean_num_flops, dtype=torch.float64, device=engine.device),
                 engine.parallelism_context.get_mesh("dp"),
-            )
+            ).item()
 
         performance = compute_training_performance_metrics(
             num_tokens=self._step_num_tokens_per_dp_rank,
@@ -433,7 +434,12 @@ class Trainer(Configurable):
                     device_mem_stats.num_alloc_retries
                 ),
                 "trainer/memory/num_ooms": float(device_mem_stats.num_ooms),
-                **collect_aux_loss_metrics(engine.parallelism_context),
+                **{
+                    key: value.item()
+                    for key, value in collect_aux_loss_metrics(
+                        engine.parallelism_context
+                    ).items()
+                },
                 **(
                     {"trainer/mfu_percent": performance["mfu_percent"]}
                     if "mfu_percent" in performance
@@ -451,18 +457,15 @@ class Trainer(Configurable):
         TorchStore copies (and casts) each tensor straight into StorageVolume
         memory; other transports make a GPU cast copy of each batch first.
 
-        The controller overlaps this push with the next forward/backward (see
-        `Controller._trainer_loop`), which is safe because:
+        Ordering (see `Controller._trainer_loop`):
         - The worker synchronizes the push stream and runs the put with it
-          current, so TorchStore reads weights after the last optimizer step
-          without waiting on later forward/backward work, and forward/backward
-          does not mutate persistent model state.
+          current, so TorchStore reads weights after the last optimizer step.
         - The TorchStore put runs in an `asyncio.to_thread` worker, so it
-          progresses while a synchronous forward/backward blocks this actor's
-          event loop.
-        - The controller awaits this push before the next optimizer step mutates
-          the model, and awaits the generators' pull of it before the next push
-          overwrites the TorchStore key.
+          doesn't block this actor's event loop.
+        - The controller awaits this push before the next forward/backward,
+          which blocks this actor's event loop and would delay the push's reply.
+        - The controller awaits the generators' pull of this push before the
+          next push overwrites the TorchStore key.
 
         Every push carries the trainable parameters and the buffers. Generators load the
         frozen parameters from `generator.checkpointer`: for LoRA the base, so a push

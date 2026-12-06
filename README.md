@@ -137,6 +137,7 @@ the [model guide](torchtitan/models/README.md).
 
 **Memory and performance**
 - [Activation checkpointing](torchtitan/distributed/ACTIVATION_REMAT.md): full, selective, and regional
+- [Activation offloading](torchtitan/distributed/ACTIVATION_OFFLOAD.md) to CPU of the activations remat (activation checkpointing) retains
 - Regional `torch.compile` and CUDA graphs
 - [MXFP8](torchtitan/quantization/mxfp8/README.md) and [NVFP4](torchtitan/quantization/nvfp4/README.md) training
 - FlashAttention 3/4, FlexAttention, and varlen attention
@@ -232,8 +233,8 @@ validated against; see [RELEASE.md](RELEASE.md).
   ```bash
   USE_CPP=0 pip install --pre -r .github/requirements-torchao.txt --index-url https://download.pytorch.org/whl/nightly/cu132
   ```
-- **RL:** `scripts/install_rl_env.sh` installs the vLLM, Monarch, and TorchStore
-  nightlies and the FlashAttention build for your GPU. See the
+- **RL:** `scripts/install_rl_env.sh` installs the PyTorch nightly, a vLLM
+  release, Monarch, TorchStore and the FlashAttention build for your GPU. See the
   [RL quick start](torchtitan/rl/README.md#quick-start).
 - **Extras** for vision, FLUX, RL, and development are also available as
   `pip install -e ".[vlm,flux,rl,dev]"`.

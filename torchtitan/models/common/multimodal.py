@@ -13,15 +13,13 @@ packed-bank row for every placeholder token.
 """
 
 from dataclasses import dataclass
-from typing import cast, Self
+from typing import cast
 
 import spmd_types as spmd
 import torch
 
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed.activation_remat import ActivationRematConfig
-from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 
@@ -40,6 +38,9 @@ class MultimodalModel(Decoder):
     """
 
     multimodal_encoder_fqns: tuple[str, ...] = ()
+    # Whether the model's image tokens take 3D (temporal, height, width) M-RoPE positions:
+    # its ``preprocess_inputs`` reads ``mrope_positions``, which the data side builds.
+    uses_mrope_positions: bool = False
 
     @dataclass(kw_only=True, slots=True)
     class Config(Decoder.Config):
@@ -55,6 +56,12 @@ class MultimodalModel(Decoder):
                     f"{owner.multimodal_encoder_fqns}; use the model family's "
                     "text-only Decoder for a model without encoders."
                 )
+
+        @property
+        def uses_mrope_positions(self) -> bool:
+            """The model's `MultimodalModel.uses_mrope_positions`: whether the data side
+            builds 3D M-RoPE positions (``mrope_positions``) for image tokens."""
+            return cast(type[MultimodalModel], type(self)._owner).uses_mrope_positions
 
         def build_flops_estimator(
             self,
@@ -88,36 +95,13 @@ class MultimodalModel(Decoder):
                 estimate(input_dict) for estimate in encoder_estimates
             )
 
-    def parallelize(
-        self,
-        *,
-        parallelism_context: ParallelismContext,
-        precision: PrecisionConfig,
-        parallelism: ParallelismConfig,
-        local_compile: LocalCompileConfig,
-        activation_remat: ActivationRematConfig | None,
-        dump_folder: str,
-    ) -> Self:
-        # Bind local implementations early; torch.compile traces on first use.
-        local_compile.apply()
-        with parallelism_context.activate_spmd():
-            self._parallelize(parallelism_context)
-            encoders = [
-                (encoder_fqn, encoder)
-                for encoder_fqn in self.multimodal_encoder_fqns
-                if (encoder := getattr(self, encoder_fqn)) is not None
-            ]
-            if activation_remat is not None:
-                activation_remat.apply(self)
-                for encoder_fqn, encoder in encoders:
-                    activation_remat.apply(encoder, module_fqn=encoder_fqn)
-
-            self._apply_fsdp(
-                parallelism_context=parallelism_context,
-                precision=precision,
-                parallelism=parallelism,
-            )
-        return self
+    def _remat_block_container_fqns(self) -> list[str]:
+        encoder_containers = [
+            f"{encoder_fqn}.layers"
+            for encoder_fqn in self.multimodal_encoder_fqns
+            if getattr(self, encoder_fqn) is not None
+        ]
+        return [*encoder_containers, *super()._remat_block_container_fqns()]
 
     def _apply_fsdp(
         self,

@@ -53,7 +53,7 @@ from torchtitan.rl.observability.metrics import MetricsProcessor
 from torchtitan.rl.rollout.data import IterableRolloutDataLoader
 from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker, Rollouter
 from torchtitan.rl.rollout.rubric import Rubric
-from torchtitan.rl.trainer.batcher import Batcher
+from torchtitan.rl.rollout.token_env import TokenEnv
 from torchtitan.rl.trainer.losses import GRPOLoss
 from torchtitan.rl.trainer.trainer import Trainer
 
@@ -90,8 +90,6 @@ def rl_grpo_qwen3_5_0_8b_geometry3k() -> Controller.Config:
             num_samples_per_prompt=8,
             # One pass over the 601 test problems (the dataset reshuffles each epoch).
             validation=ValidationConfig(steps=601),
-            # Qwen3.5's image tokens take M-RoPE positions.
-            batcher=Batcher.Config(build_mrope_positions=True),
         ),
         rollouter=Rollouter.Config(
             training_dataloader=IterableRolloutDataLoader.Config(
@@ -105,6 +103,7 @@ def rl_grpo_qwen3_5_0_8b_geometry3k() -> Controller.Config:
             worker=MessageEnvRolloutWorker.Config(
                 rubric=Rubric.Config(reward_fns=[RewardMathVerify.Config(weight=1.0)]),
                 message_env=Geometry3kEnv.Config(),
+                token_env=TokenEnv.Config(max_rollout_tokens=seq_len),
             ),
         ),
         vision_processor=VisionProcessor.Config(**QWEN3_5_VISION_PROCESSOR_KWARGS),
@@ -128,6 +127,7 @@ def rl_grpo_qwen3_5_0_8b_geometry3k() -> Controller.Config:
             ),
             training=TrainingConfig(
                 disable_accelerator_graphs=True,
+                preprocess_microbatch_groups_lazily=True,
                 num_tokens_per_microbatch_per_dp_rank=2 * seq_len,
             ),
             parallelism=trainer_parallelism,

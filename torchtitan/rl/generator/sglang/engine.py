@@ -20,9 +20,11 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import triton
+from sglang.srt.layers.sampler import SGLANG_RETURN_ORIGINAL_LOGPROB
 from sglang.srt.managers.io_struct import (
     AbortReq,
     BatchTokenIDOutput,
@@ -39,6 +41,7 @@ from sglang.srt.managers.scheduler import (
 )
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import get_parallel, publish, SpawnRanks
+from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils.common import next_power_of_2
@@ -68,7 +71,7 @@ from torchtitan.rl.generator.types import (
     EngineRequest,
     FinishedRequest,
     RequestMetricsInputs,
-    SamplingConfig,
+    RequestSampling,
 )
 
 logger = logging.getLogger(__name__)
@@ -82,6 +85,7 @@ _TORCHTITAN_SERVER_ARGS = frozenset(
         "model_config_parser",
         "skip_tokenizer_init",
         "dtype",
+        "mamba_track_interval",
         "tp_size",
         "attn_dp_size",
         "mem_fraction_static",
@@ -101,11 +105,13 @@ _TORCHTITAN_SERVER_ARGS = frozenset(
         "chunked_prefill_size",
         "random_seed",
         "enable_deterministic_inference",
+        "sampling_backend",
         "disable_custom_all_reduce",
         # SGLang's limit counts only the requests in its waiting queue, so it would
         # not count the requests the engine holds back (see
         # SGLangEngine._awaiting_prefill).
         "max_queued_requests",
+        "enable_unified_memory",
     }
 )
 
@@ -118,9 +124,7 @@ class SGLangEngine(GenerationEngine):
     identical decisions, as the engine loop's SPMD contract requires. ``step()`` runs one
     iteration of SGLang's overlap event loop, so the CPU schedules the next batch while
     the GPU runs the current one, and returns the requests whose results that iteration
-    processed. For linear attention (GDN, KDA) models, whose radix cache of recurrent
-    states disables overlap without SGLang's extra_buffer strategy (not registered,
-    see the README), it runs one iteration of SGLang's normal event loop instead.
+    processed.
 
     See ``GenerationEngine`` for the build arguments and the threading contract.
     """
@@ -193,6 +197,18 @@ class SGLangEngine(GenerationEngine):
                         "to a run) in hicache_storage_backend_extra_config (a JSON "
                         "string)"
                     )
+                if "master_server_address" in extra_config:
+                    raise ValueError(
+                        "Remove master_server_address from "
+                        "hicache_storage_backend_extra_config: the controller starts "
+                        "the job's Mooncake master on its host and sets this address "
+                        "for every generator (got "
+                        f"{extra_config['master_server_address']!r})"
+                    )
+
+        @property
+        def uses_mooncake_store(self) -> bool:
+            return self.extra_server_args.get("hicache_storage_backend") == "mooncake"
 
     def __init__(
         self,
@@ -211,6 +227,7 @@ class SGLangEngine(GenerationEngine):
         reset_kv_cache_on_model_state_dict_load: bool,
         model_state_dict_load_mode: ModelStateDictLoadMode,
         vision_processor: VisionProcessor.Config | None,
+        mooncake_master_address: str | None,
         rank: int,
         generator_name: str,
         output_dir: str,
@@ -221,8 +238,12 @@ class SGLangEngine(GenerationEngine):
                 "SGLangEngine serves text prompts only; image prompts "
                 "(Controller.Config.vision_processor) need VLLMEngine."
             )
-        if parallelism.enable_sequence_parallel:
-            raise ValueError("SGLangEngine does not support sequence parallelism")
+        if SGLANG_RETURN_ORIGINAL_LOGPROB:
+            raise ValueError(
+                "SGLANG_RETURN_ORIGINAL_LOGPROB makes SGLang return logprobs before "
+                "temperature, but the trainer's importance ratio needs the logprobs of the "
+                "distribution SGLang samples from: unset it."
+            )
         # Reset mode clears KV at each weight load instead of salting requests by
         # policy version, but SGLang's KV reset (flush_cache) clears GPU and host
         # memory, not the storage backend: unsalted requests would read KV that
@@ -320,6 +341,7 @@ class SGLangEngine(GenerationEngine):
             gpu_memory_limit=gpu_memory_limit,
             max_num_batched_tokens=max_num_batched_tokens,
             debug=debug,
+            mooncake_master_address=mooncake_master_address,
         )
         publish(
             server_args,
@@ -371,15 +393,7 @@ class SGLangEngine(GenerationEngine):
         self._awaiting_prefill: dict[
             tuple[int, str | None, tuple[int, ...]], tuple[Req, list[Req]]
         ] = {}
-        # Linear attention models don't hold requests. Without SGLang's extra_buffer
-        # strategy, SGLang saves a linear attention state only at the end of a
-        # cached prefix. A request with the same prompt still computes the prompt's
-        # last token, which needs the state one token earlier, so it can reuse
-        # nothing, and holding it would only delay it.
-        self._hold_shared_prompts = not has_linear_attention
-        # SGLang turns overlap scheduling off only for linear attention models (see
-        # step()).
-        if not self._scheduler.enable_overlap and not has_linear_attention:
+        if not self._scheduler.enable_overlap:
             raise ValueError("SGLangEngine needs SGLang's overlap scheduler")
         self._init_event_loop()
         # Exclude the ~1.5M objects SGLang's modules and the build created from garbage
@@ -399,6 +413,7 @@ class SGLangEngine(GenerationEngine):
         gpu_memory_limit: float,
         max_num_batched_tokens: int | None,
         debug: DebugConfig,
+        mooncake_master_address: str | None,
     ) -> ServerArgs:
         """Build SGLang's ``ServerArgs`` (see ``GenerationEngine`` for the arguments)."""
         server_kwargs: dict[str, Any] = dict(
@@ -427,7 +442,7 @@ class SGLangEngine(GenerationEngine):
             # SGLang's default for this backend (its 128-token pages are for its own
             # FA4 backend). 128-token pages would put batch-invariant decode on FA4's
             # SwapAB kernel, which does not match prefill bitwise (see vLLM's
-            # _FA4PageSize).
+            # _FlashAttentionPageSize).
             page_size=1,
             # Smaller `priority` runs first and is preempted last; EngineRequest.group_id
             # (-1 for all validation) puts older groups first (see its docstring).
@@ -439,11 +454,25 @@ class SGLangEngine(GenerationEngine):
             # session is released, so its next turn finds it: eviction takes
             # unreferenced KV first, and referenced KV only when nothing else is left.
             enable_session_radix_cache=True,
+            # Linear attention (GDN, KDA) models: while decoding, SGLang's extra_buffer
+            # prefix cache snapshots each request's state every 64 tokens. A session's
+            # next turn resumes from the previous turn's last snapshot, so it
+            # recomputes at most the previous turn's last 63 tokens (up to 255 with
+            # SGLang's default of 256). KDA needs a multiple of 64: its decode
+            # snapshots assume an empty replay state.
+            mamba_track_interval=64,
             disable_cuda_graph=self.config.cuda_graph == "none",
             # The wrapper loads its weights when SGLang builds it.
             skip_server_warmup=True,
             log_level="warning",
         )
+        if any(
+            isinstance(layer.attention, LinearAttention.Config)
+            for layer in model.layers
+        ):
+            # KV and GDN / KDA states share one pool, so memory one does not use can
+            # hold the other (see the README). SGLang builds it for hybrid models only.
+            server_kwargs["enable_unified_memory"] = True
         if self.config.cuda_graph == "full":
             # Full graphs also capture attention, whose eager CPU cost otherwise
             # dominates small prefills. SGLang runs a prefill batch eagerly if it
@@ -461,6 +490,15 @@ class SGLangEngine(GenerationEngine):
             server_kwargs["chunked_prefill_size"] = (
                 max_num_batched_tokens * parallelism.data_parallel_degree
             )
+        # SGLang's PyTorch sampler keeps at most top_k tokens, so each kept set fits its row.
+        # FlashInfer's keeps every token tied at the cutoff, common with bf16 logits.
+        # Full-vocabulary batches skip both (`Sampler._sample_from_probs`), but a batch that
+        # mixes a greedy request (SGLang samples it as top_k=1) with sampled ones sorts the
+        # vocabulary.
+        # TODO(https://github.com/sgl-project/sglang/issues/54904): SGLang's PyTorch sampler
+        # sorts the whole vocabulary when it captures the sampling mask (~4x FlashInfer);
+        # its torch.topk(max_top_k) shortcut would do.
+        server_kwargs["sampling_backend"] = "pytorch"
         if debug.seed is not None:
             server_kwargs["random_seed"] = debug.seed
             # SGLang samples with each request's seed only in deterministic mode,
@@ -473,6 +511,14 @@ class SGLangEngine(GenerationEngine):
             server_kwargs.keys() - _TORCHTITAN_SERVER_ARGS
         )
         server_kwargs.update(self.config.extra_server_args)
+        if mooncake_master_address is not None:
+            extra_config = json.loads(
+                server_kwargs["hicache_storage_backend_extra_config"]
+            )
+            extra_config["master_server_address"] = mooncake_master_address
+            server_kwargs["hicache_storage_backend_extra_config"] = json.dumps(
+                extra_config
+            )
         return ServerArgs(**server_kwargs)
 
     def _init_event_loop(self) -> None:
@@ -482,8 +528,6 @@ class SGLangEngine(GenerationEngine):
         # API to run its loop one iteration at a time.
         scheduler = self._scheduler
         scheduler._war_barrier_enabled = is_war_barrier_enabled()
-        if not scheduler.enable_overlap:
-            return
         scheduler.enable_skip_finishing_decode = True
         scheduler.result_queue = deque()
         # The schedule stream must differ from the forward stream to overlap them.
@@ -527,11 +571,12 @@ class SGLangEngine(GenerationEngine):
         holding, SGLang would prefill a rollout group's samples in one batch and
         each would compute the whole prompt, because SGLang caches a request's KV
         only after its prefill. SGLang's own parallel sampling (n > 1) prefills
-        the prompt once first for the same reason. Linear attention models do not
-        hold requests (see ``_hold_shared_prompts``).
+        the prompt once first for the same reason.
         """
         sglang_requests = []
         rejected: list[tuple[str, Exception]] = []
+        # The top-k row width of each request that asks for kept sets.
+        kept_set_widths: dict[str, int] = {}
         vocab_size = self._scheduler.model_config.vocab_size
         for request in requests:
             prompt = request.prompt.token_ids
@@ -560,6 +605,12 @@ class SGLangEngine(GenerationEngine):
                 if self._reset_kv_cache_on_model_state_dict_load
                 else str(request.min_policy_version)
             )
+            returns_kept_sets = (
+                request.sampling.filters_vocab
+                and request.sampling.num_topk_logprobs > 0
+            )
+            if returns_kept_sets:
+                kept_set_widths[request.request_id] = request.sampling.num_topk_logprobs
             sglang_request = TokenizedGenerateReqInput(
                 rid=request.request_id,
                 input_text=None,
@@ -571,8 +622,15 @@ class SGLangEngine(GenerationEngine):
                 return_logprob=True,
                 # Only the sampled tokens' logprobs, none of the prompt's.
                 logprob_start_len=-1,
-                top_logprobs_num=0,
+                # With top-k/top-p, the top-k rows are the kept sets instead.
+                top_logprobs_num=(
+                    0 if returns_kept_sets else request.sampling.num_topk_logprobs
+                ),
                 token_ids_logprob=None,
+                # Each kept token's logprob, renormalized over the kept set.
+                # TODO: move to return_sampling_logprobs once sgl-project/sglang#51439 lands.
+                return_sampling_mask=returns_kept_sets,
+                sampling_logprobs_mode="support" if returns_kept_sets else "selected",
                 stream=False,
                 priority=max(request.group_id, -1),
                 cache_salt=cache_salt,
@@ -599,19 +657,22 @@ class SGLangEngine(GenerationEngine):
         queued: dict[str, Req] = {}
         for req in self._scheduler.waiting_queue:
             if req.rid in admitted:
-                self._output_collector.admit(req, arrival_times[req.rid])
+                self._output_collector.admit(
+                    req,
+                    arrival_times[req.rid],
+                    kept_set_width=kept_set_widths.get(req.rid, 0),
+                )
                 queued[req.rid] = req
-        if self._hold_shared_prompts:
-            held = set()
-            # In admission order, so every TP rank picks the same leaders.
-            for req in queued.values():
-                key = (req.priority, req.cache_salt, tuple(req.origin_input_ids))
-                if key in self._awaiting_prefill:
-                    self._awaiting_prefill[key][1].append(req)
-                    held.add(req.rid)
-                else:
-                    self._awaiting_prefill[key] = (req, [])
-            self._scheduler.waiting_queue.take(lambda req: req.rid in held)
+        held = set()
+        # In admission order, so every TP rank picks the same leaders.
+        for req in queued.values():
+            key = (req.priority, req.cache_salt, tuple(req.origin_input_ids))
+            if key in self._awaiting_prefill:
+                self._awaiting_prefill[key][1].append(req)
+                held.add(req.rid)
+            else:
+                self._awaiting_prefill[key] = (req, [])
+        self._scheduler.waiting_queue.take(lambda req: req.rid in held)
         for finished, abort_message in self._output_collector.take():
             if finished.request_id in admitted:
                 assert (
@@ -626,9 +687,9 @@ class SGLangEngine(GenerationEngine):
         return rejected
 
     def _build_sampling_params(
-        self, sampling: SamplingConfig, *, prompt_length: int
+        self, sampling: RequestSampling, *, prompt_length: int
     ) -> SamplingParams:
-        """Translate a ``SamplingConfig`` into SGLang ``SamplingParams`` (n=1).
+        """Translate a ``RequestSampling`` into SGLang ``SamplingParams`` (n=1).
 
         As in vLLM, prompt and output together take at most the model's
         ``max_context_length`` tokens; SGLang's own cap is above it (see
@@ -643,6 +704,8 @@ class SGLangEngine(GenerationEngine):
         params = SamplingParams(
             temperature=sampling.temperature,
             top_p=sampling.top_p,
+            # -1 disables top-k in SGLang.
+            top_k=-1 if sampling.top_k is None else sampling.top_k,
             max_new_tokens=min(
                 sampling.max_tokens, max(self._max_context_length - prompt_length, 0)
             ),
@@ -686,16 +749,7 @@ class SGLangEngine(GenerationEngine):
         with torch.no_grad(), scheduler.device_module.StreamContext(
             scheduler.schedule_stream
         ):
-            if scheduler.enable_overlap:
-                _overlap_event_loop_iteration(scheduler)
-            else:
-                # TODO(https://github.com/sgl-project/sglang/issues/48463): SGLang's
-                # radix cache keeps linear attention states with its no_buffer
-                # strategy, which runs only without overlap scheduling, so SGLang
-                # turns overlap off for these models. Its extra_buffer strategy keeps
-                # overlap, but needs the kernels to write state snapshots at
-                # intermediate positions (see register_to_sglang).
-                _normal_event_loop_iteration(scheduler)
+            _overlap_event_loop_iteration(scheduler)
             # When SGLang processes a prefill's results, it appends the request's
             # first output token and inserts the prompt's KV into its radix cache.
             # So once a leader has an output token (or has finished), queue its
@@ -785,35 +839,40 @@ class _OutputCollector:
 
     def __init__(self) -> None:
         # Tokens and logprobs received so far, per unfinished request.
-        self._partial: dict[str, tuple[list[int], list[float]]] = {}
+        self._partial_requests: dict[str, _PartialRequest] = {}
         self._finished: list[tuple[FinishedRequest, str | None]] = []
         # SGLang's request object, the arrival time and the first wait queue entry
         # time of each admitted request. SGLang restamps its wait queue entry time
         # when it retracts the request.
         self._admitted: dict[str, tuple[Req, float, float]] = {}
 
-    def admit(self, req: Req, arrival_time: float) -> None:
-        """Record an admitted request, for its metrics inputs when it finishes."""
+    def admit(self, req: Req, arrival_time: float, *, kept_set_width: int) -> None:
+        """Record an admitted request, for its metrics inputs when it finishes, and the width
+        of the top-k rows its kept sets fill (0 unless it asked for kept sets)."""
         self._admitted[req.rid] = (
             req,
             arrival_time,
             req.time_stats.wait_queue_entry_time,
         )
+        if kept_set_width:
+            self._partial_requests[req.rid] = _PartialRequest(
+                kept_set_width=kept_set_width
+            )
 
     def send_output(self, output: Any, recv_obj: Any = None) -> None:
         """The sockets' send: token increments (``BatchTokenIDOutput``) and aborts."""
         if isinstance(output, BatchTokenIDOutput):
             self._receive_tokens(output)
         elif isinstance(output, AbortReq):
-            token_ids, token_logprobs = self._partial.pop(output.rid, ([], []))
+            partial_request = self._partial_requests.pop(output.rid, _PartialRequest())
             self._admitted.pop(output.rid, None)
             reason = output.finished_reason or {}
             self._finished.append(
                 (
                     FinishedRequest(
                         request_id=output.rid,
-                        token_ids=token_ids,
-                        token_logprobs=token_logprobs,
+                        token_ids=partial_request.token_ids,
+                        token_logprobs=partial_request.token_logprobs,
                         finish_reason="abort",
                         metrics_inputs=RequestMetricsInputs(
                             num_cached_tokens=None, has_stats=False
@@ -836,17 +895,51 @@ class _OutputCollector:
         for i, (request_id, reason) in enumerate(
             zip(output.rids, output.finished_reasons, strict=True)
         ):
-            token_ids, token_logprobs = self._partial.setdefault(request_id, ([], []))
-            token_ids.extend(output.output_ids_flat[offsets[i] : offsets[i + 1]])
-            token_logprobs.extend(output.output_token_logprobs_val[i])
+            partial_request = self._partial_requests.setdefault(
+                request_id, _PartialRequest()
+            )
+            partial_request.token_ids.extend(
+                output.output_ids_flat[offsets[i] : offsets[i + 1]]
+            )
+            partial_request.token_logprobs.extend(output.output_token_logprobs_val[i])
+            # Requests that ask for no top-k logprobs (top_logprobs_num=0) get no rows.
+            if output.output_top_logprobs_val is not None:
+                partial_request.topk_logprobs.extend(output.output_top_logprobs_val[i])
+                partial_request.topk_token_ids.extend(output.output_top_logprobs_idx[i])
+            # Requests that didn't ask for kept sets (e.g. validation) get None.
+            kept_set_chunks = output.output_token_sampling_mask
+            if kept_set_chunks is not None and kept_set_chunks[i] is not None:
+                partial_request.kept_set_chunks.append(kept_set_chunks[i])
             if reason is None:
                 continue
-            del self._partial[request_id]
+            del self._partial_requests[request_id]
+            token_ids = partial_request.token_ids
+            token_logprobs = partial_request.token_logprobs
             if len(token_logprobs) != len(token_ids):
                 raise ValueError(
                     f"{request_id}: {len(token_ids)} tokens but "
                     f"{len(token_logprobs)} logprobs"
                 )
+            topk_token_ids, topk_logprobs = None, None
+            if partial_request.topk_logprobs:
+                # One list of k values per token. np.asarray raises on ragged rows, and the
+                # training batch builder checks one row per loss token.
+                topk_token_ids = np.asarray(
+                    partial_request.topk_token_ids, dtype=np.int32
+                )
+                topk_logprobs = np.asarray(
+                    partial_request.topk_logprobs, dtype=np.float32
+                )
+            # An aborted response is never trained (TokenEnv marks it ERROR_INFRA, the
+            # Verifiers generation server answers 502), so its kept sets aren't checked.
+            if partial_request.kept_set_chunks and reason["type"] != "abort":
+                # The loss's generator logprob is the sampled token's in its kept set: the
+                # distribution it was sampled from.
+                (
+                    topk_token_ids,
+                    topk_logprobs,
+                    token_logprobs,
+                ) = partial_request.kept_set_rows(request_id)
             stats = output.request_stats[i] if output.request_stats else None
             num_cached_tokens = None if stats is None else stats.cached_tokens
             if reason["type"] == "abort":
@@ -870,6 +963,8 @@ class _OutputCollector:
                 token_logprobs=token_logprobs,
                 finish_reason=reason["type"],
                 metrics_inputs=metrics_inputs,
+                topk_token_ids=topk_token_ids,
+                topk_logprobs=topk_logprobs,
             )
             abort_message = (
                 reason.get("message", "aborted by SGLang")
@@ -877,6 +972,75 @@ class _OutputCollector:
                 else None
             )
             self._finished.append((finished, abort_message))
+
+
+@dataclass(slots=True)
+class _PartialRequest:
+    """One unfinished request's tokens and logprobs received so far."""
+
+    token_ids: list[int] = field(default_factory=list)
+    token_logprobs: list[float] = field(default_factory=list)
+    # One row of SGLang's top-k per token (a list of k values), when the request asked for them.
+    topk_token_ids: list[list[int]] = field(default_factory=list)
+    topk_logprobs: list[list[float]] = field(default_factory=list)
+    # With top-k/top-p: the width of the top-k rows, and SGLang's kept sets, one chunk per
+    # output increment.
+    kept_set_width: int = 0
+    kept_set_chunks: list[SamplingMaskChunk] = field(default_factory=list)
+
+    def kept_set_rows(
+        self, request_id: str
+    ) -> tuple[np.ndarray, np.ndarray, list[float]]:
+        """Each token's kept set as a top-k row, padded to ``kept_set_width`` with id 0 and
+        logprob -inf, and each sampled token's logprob in its kept set.
+
+        Example (width 3): tokens [7, 2], kept sets [5, 7] and [2] with logprobs
+        [-0.4, -1.1] and [0.0] -> ids [[5, 7, 0], [2, 0, 0]],
+        logprobs [[-0.4, -1.1, -inf], [0.0, -inf, -inf]], sampled logprobs [-1.1, 0.0].
+        """
+        chunks = self.kept_set_chunks
+        lengths = np.concatenate([chunk.lengths for chunk in chunks])
+        kept_token_ids = np.concatenate([chunk.token_ids for chunk in chunks])
+        kept_logprobs = np.concatenate([chunk.logprobs for chunk in chunks])
+        num_tokens = len(self.token_ids)
+
+        if (
+            len(lengths) != num_tokens
+            or int(lengths.sum()) != len(kept_token_ids)
+            or len(kept_logprobs) != len(kept_token_ids)
+            or (lengths < 1).any()
+        ):
+            min_length = int(lengths.min()) if len(lengths) else None
+            raise ValueError(
+                f"{request_id}: {len(lengths)} kept sets (sizes sum to {int(lengths.sum())}, "
+                f"min {min_length}) with {len(kept_token_ids)} ids and "
+                f"{len(kept_logprobs)} logprobs, for {num_tokens} tokens"
+            )
+
+        if (lengths > self.kept_set_width).any():
+            raise ValueError(
+                f"{request_id}: a kept set of {lengths.max()} tokens, wider than its "
+                f"top-k rows ({self.kept_set_width}); SGLang's PyTorch sampling backend "
+                "keeps at most top_k"
+            )
+
+        row = np.repeat(np.arange(num_tokens), lengths)
+        column = np.arange(len(kept_token_ids)) - np.repeat(
+            np.cumsum(lengths) - lengths, lengths
+        )
+        topk_token_ids = np.zeros((num_tokens, self.kept_set_width), dtype=np.int32)
+        topk_token_ids[row, column] = kept_token_ids
+        topk_logprobs = np.full(
+            (num_tokens, self.kept_set_width), -np.inf, dtype=np.float32
+        )
+        topk_logprobs[row, column] = kept_logprobs
+
+        is_sampled = kept_token_ids == np.asarray(self.token_ids)[row]
+        if (np.bincount(row[is_sampled], minlength=num_tokens) != 1).any():
+            raise ValueError(
+                f"{request_id}: a sampled token is not once in its kept set"
+            )
+        return topk_token_ids, topk_logprobs, kept_logprobs[is_sampled].tolist()
 
 
 def _metrics_inputs(
@@ -909,29 +1073,6 @@ def _metrics_inputs(
         num_generation_tokens=num_generation_tokens,
         num_preemptions=req.retraction_count,
     )
-
-
-def _normal_event_loop_iteration(scheduler: Scheduler) -> None:
-    """One iteration of ``Scheduler.event_loop_normal``, without receiving requests.
-
-    The engine loop admits requests through ``add_requests`` instead.
-    """
-    # TODO(https://github.com/sgl-project/sglang/issues/48472): SGLang has no public
-    # single-iteration API; this mirrors the loop body of the pinned SGLang version and
-    # must be kept in sync with it.
-    scheduler.increment_scheduler_iterations()
-    plan = scheduler.get_next_batch_to_run(
-        running_batch=scheduler.running_batch, last_batch=scheduler.last_batch
-    )
-    scheduler.running_batch = plan.running_batch
-    batch = plan.batch_to_run
-    scheduler.cur_batch_for_debug = batch
-    if batch:
-        scheduler.process_batch_result(batch, scheduler.run_batch(batch))
-    else:
-        scheduler._sched_idled = True
-        scheduler.on_idle()
-    scheduler.last_batch = batch
 
 
 def _overlap_event_loop_iteration(scheduler: Scheduler) -> None:
