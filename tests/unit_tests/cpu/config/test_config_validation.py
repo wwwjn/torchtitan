@@ -112,6 +112,42 @@ def test_lazy_preprocessing_config_restrictions() -> None:
     )
 
 
+def test_offload_gradients_between_pp_schedules_config_restrictions() -> None:
+    with pytest.raises(ValueError, match="requires pipeline parallelism"):
+        TrainingEngine.Config(
+            training=TrainingConfig(
+                offload_gradients_between_pp_schedules=True,
+                disable_accelerator_graphs=True,
+            )
+        )
+    with pytest.raises(
+        ValueError, match="requires training.disable_accelerator_graphs=True"
+    ):
+        TrainingEngine.Config(
+            training=TrainingConfig(offload_gradients_between_pp_schedules=True),
+            parallelism=ParallelismConfig(pipeline_parallel_degree=2),
+        )
+    with pytest.raises(ValueError, match="defer_gradient_reduction=False"):
+        TrainingEngine.Config(
+            training=TrainingConfig(
+                offload_gradients_between_pp_schedules=True,
+                disable_accelerator_graphs=True,
+            ),
+            parallelism=ParallelismConfig(
+                pipeline_parallel_degree=2,
+                storage_sharding=FullyShardConfig(defer_gradient_reduction=True),
+            ),
+        )
+
+    TrainingEngine.Config(
+        training=TrainingConfig(
+            offload_gradients_between_pp_schedules=True,
+            disable_accelerator_graphs=True,
+        ),
+        parallelism=ParallelismConfig(pipeline_parallel_degree=2),
+    )
+
+
 def test_graph_trainer_rejects_per_group_accelerator_graphs() -> None:
     config = llama3_debugmodel(attn_backend="flex")
     with pytest.raises(ValueError, match="not supported with GraphTrainer"):

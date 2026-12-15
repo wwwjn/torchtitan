@@ -6,6 +6,7 @@
 
 import contextlib
 import logging
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -14,8 +15,10 @@ from typing import Any, cast, NamedTuple, TYPE_CHECKING, TypeAlias
 
 import spmd_types as spmd
 import torch
+import torch.cuda._pin_memory_utils as pin_memory_utils
 import torch.distributed.checkpoint.stateful
 from torch.distributed.fsdp import FSDPModule
+from torch.distributed.tensor import DTensor
 
 from torchtitan.components.checkpointer import BaseCheckpointManager, CheckpointManager
 from torchtitan.components.data.types import TrainingMicrobatch
@@ -92,6 +95,109 @@ class ForwardBackwardResult(NamedTuple):
 LossAndMetrics: TypeAlias = tuple[torch.Tensor, list[list[dict[str, torch.Tensor]]]]
 
 _ForwardBackwardFn: TypeAlias = Callable[[list[Any], torch.Tensor], LossAndMetrics]
+
+
+class _HostGradientBuffer:
+    """Pinned host copies of this rank's gradients between the pipeline schedules of one
+    step (``training.offload_gradients_between_pp_schedules``).
+
+        schedule 1   grads g1 on device  -> offload: host = g1, param.grad = None
+        schedule 2   grads g2 on device  -> offload: restore (g2 + g1), host = g2 + g1
+        schedule 3   grads g3 on device  -> restore: param.grad = g3 + (g2 + g1)
+
+    FSDP accumulates into an existing gradient (``grad += new``); restoring computes
+    ``new + offloaded`` instead, and floating-point addition is commutative, so the
+    result is bitwise the same. Every copy runs on the current stream, so freeing a
+    device gradient right after its copy, and overwriting the host buffer after an
+    earlier copy read it, are ordered. The host never reads the buffer.
+    """
+
+    def __init__(self) -> None:
+        # One flat buffer per gradient dtype, allocated at the first offload and kept.
+        self._buffers: dict[torch.dtype, torch.Tensor] = {}
+        # parameter -> (host view, device, DTensor (mesh, placements, shape, stride) or None)
+        self._offloaded: dict[
+            torch.nn.Parameter,
+            tuple[torch.Tensor, torch.device, tuple[Any, ...] | None],
+        ] = {}
+
+    def offload(self, parameters: list[torch.nn.Parameter]) -> None:
+        """Move every gradient of ``parameters`` to host memory and drop it on the device."""
+        if self._offloaded:
+            self.restore()
+        local_gradients = [
+            (parameter, _local_tensor(parameter.grad))
+            for parameter in parameters
+            if parameter.grad is not None
+        ]
+        numel_by_dtype: dict[torch.dtype, int] = {}
+        for _, local in local_gradients:
+            numel_by_dtype[local.dtype] = (
+                numel_by_dtype.get(local.dtype, 0) + local.numel()
+            )
+        for dtype, numel in numel_by_dtype.items():
+            buffer = self._buffers.get(dtype)
+            if buffer is None or buffer.numel() < numel:
+                if buffer is not None:
+                    # `restore` may have queued copies out of the old buffer; they must
+                    # finish before it is unpinned and freed.
+                    torch.accelerator.synchronize()
+                self._buffers[dtype] = _pinned_host_buffer(numel, dtype)
+
+        offsets = dict.fromkeys(numel_by_dtype, 0)
+        for parameter, local in local_gradients:
+            offset = offsets[local.dtype]
+            offsets[local.dtype] = offset + local.numel()
+            host = self._buffers[local.dtype][offset : offset + local.numel()].view(
+                local.shape
+            )
+            host.copy_(local, non_blocking=True)
+            grad = parameter.grad
+            layout = (
+                (grad.device_mesh, grad.placements, grad.shape, grad.stride())
+                if isinstance(grad, DTensor)
+                else None
+            )
+            self._offloaded[parameter] = (host, local.device, layout)
+            parameter.grad = None
+
+    def restore(self) -> None:
+        """Add the offloaded gradients back into the parameters' current gradients."""
+        for parameter, (host, device, layout) in self._offloaded.items():
+            offloaded = host.to(device, non_blocking=True)
+            if parameter.grad is None:
+                # The later schedules gave this parameter no gradient.
+                if layout is None:
+                    parameter.grad = offloaded
+                else:
+                    mesh, placements, shape, stride = layout
+                    parameter.grad = DTensor.from_local(
+                        offloaded,
+                        device_mesh=mesh,
+                        placements=placements,
+                        shape=shape,
+                        stride=stride,
+                        run_check=False,
+                    )
+            else:
+                _local_tensor(parameter.grad).add_(offloaded)
+        self._offloaded = {}
+
+
+def _local_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+
+
+def _pinned_host_buffer(numel: int, dtype: torch.dtype) -> torch.Tensor:
+    """A host tensor pinned in place. ``pin_memory=True`` would round a 40 GiB buffer up to
+    the next power of two."""
+    if not torch.cuda.is_available():
+        return torch.empty(numel, dtype=dtype, pin_memory=True)
+    buffer = torch.empty(numel, dtype=dtype)
+    # TODO: switch to a public, device-agnostic pinning API once one exists.
+    pin_memory_utils.pin_memory(buffer.data_ptr(), buffer.nbytes)
+    weakref.finalize(buffer, pin_memory_utils.unpin_memory, buffer.data_ptr())
+    return buffer
 
 
 class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Stateful):
@@ -238,6 +344,24 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                         "replay: replay reruns a checked step, which would preprocess its "
                         "microbatches again."
                     )
+            if self.training.offload_gradients_between_pp_schedules:
+                if self.parallelism.pipeline_parallel_degree <= 1:
+                    raise ValueError(
+                        "training.offload_gradients_between_pp_schedules requires "
+                        "pipeline parallelism (parallelism.pipeline_parallel_degree > 1)."
+                    )
+                if not self.training.disable_accelerator_graphs:
+                    raise ValueError(
+                        "training.offload_gradients_between_pp_schedules requires "
+                        "training.disable_accelerator_graphs=True: the offload runs "
+                        "between schedules on the host."
+                    )
+                if self.parallelism.storage_sharding.defer_gradient_reduction:
+                    raise ValueError(
+                        "training.offload_gradients_between_pp_schedules requires "
+                        "parallelism.storage_sharding.defer_gradient_reduction=False: "
+                        "deferred schedules keep unreduced gradients on the device."
+                    )
             num_tokens = self.training.num_tokens_per_microbatch_per_dp_rank
             sequence_parallel_degree = (
                 self.parallelism.tensor_parallel_degree
@@ -337,6 +461,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         self._forward_backward_accelerator_graph_enabled = False
         self._accelerator_graph_per_microbatch_group_enabled = False
         self._dist_moe_runtime = None
+        self._host_gradients = _HostGradientBuffer()
         self.preprocess_inputs_kwargs: dict[str, Any] = {}
         self.loss_metrics = {}
         self._initialize_distributed_runtime()
@@ -828,6 +953,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         accumulated_loss: torch.Tensor | None = None
         loss_metrics: list[list[dict[str, torch.Tensor]]] = []
         num_accumulation_steps = len(microbatch_groups)
+        offload_gradients = (
+            self.config.training.offload_gradients_between_pp_schedules
+            and num_accumulation_steps > 1
+        )
         for accumulation_index, microbatch_group in enumerate(microbatch_groups):
             is_last_accumulation_step = accumulation_index == num_accumulation_steps - 1
             prepared_inputs = microbatch_group
@@ -864,6 +993,14 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                         not defer_fsdp_gradient_reduction or is_last_accumulation_step
                     ),
                 )
+                if offload_gradients and not is_last_accumulation_step:
+                    self._host_gradients.offload(
+                        [
+                            parameter
+                            for model_part in self.model_parts
+                            for parameter in model_part.parameters()
+                        ]
+                    )
             else:
                 if defer_fsdp_gradient_reduction:
                     fsdp_root = cast(FSDPModule, self.model_parts[0])
@@ -895,6 +1032,8 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             )
 
         assert accumulated_loss is not None
+        if offload_gradients:
+            self._host_gradients.restore()
         return accumulated_loss, loss_metrics
 
     def _non_pp_forward_backward_microbatch(
