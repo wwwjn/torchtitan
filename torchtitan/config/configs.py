@@ -93,6 +93,17 @@ class TrainingConfig:
     during training. Requires ``disable_accelerator_graphs=True`` and no SDC replay.
     """
 
+    offload_gradients_between_pp_schedules: bool = False
+    """With pipeline parallelism, a step with more microbatch groups than one
+    schedule holds runs one schedule per group. Each schedule leaves its reduced,
+    sharded gradients on the device, so the next schedule's activation peak sits on
+    top of them. When True, they wait in pinned host memory (one flat buffer per
+    gradient dtype, kept across steps) and are added back after the last schedule;
+    the sum is bitwise the same. Requires pipeline parallelism,
+    ``disable_accelerator_graphs=True`` and
+    ``parallelism.storage_sharding.defer_gradient_reduction=False``.
+    """
+
 
 @dataclass(kw_only=True, slots=True)
 class PrecisionConfig:
